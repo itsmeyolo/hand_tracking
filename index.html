@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hand Tracking 3D Rotation</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background: #1a1a1a;
+            color: #fff;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        #container {
+            display: flex;
+            gap: 20px;
+            align-items: flex-start;
+        }
+        #canvas-container {
+            width: 640px;
+            height: 480px;
+            border: 2px solid #444;
+            border-radius: 8px;
+            overflow: hidden;
+            background: #000;
+        }
+        #three-container {
+            width: 640px;
+            height: 480px;
+            border: 2px solid #444;
+            border-radius: 8px;
+            overflow: hidden;
+            background: #2a2a2a;
+        }
+        #status {
+            margin-top: 10px;
+            padding: 10px;
+            background: #333;
+            border-radius: 4px;
+            min-width: 640px;
+            text-align: center;
+        }
+        button {
+            margin: 10px;
+            padding: 10px 20px;
+            background: #4CAF50;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 16px;
+        }
+        button:hover {
+            background: #45a049;
+        }
+        .hidden {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+    <h1>Hand Tracking 3D Rotation</h1>
+    <button id="startBtn">Start Camera</button>
+    <div id="container" class="hidden">
+        <div>
+            <div id="canvas-container"></div>
+            <div id="status">Waiting for hand detection...</div>
+        </div>
+        <div id="three-container"></div>
+    </div>
+
+    <!-- MediaPipe Hands -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469404/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1640029074/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1620248257/drawing_utils.js"></script>
+    
+    <!-- Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script>
+        // ============================================================================
+        // PALM NORMAL COMPUTATION
+        // ============================================================================
+        // The palm normal is computed using three key landmarks:
+        // 1. WRIST (landmark 0) - the base of the hand
+        // 2. INDEX_FINGER_MCP (landmark 5) - base of index finger
+        // 3. PINKY_MCP (landmark 17) - base of pinky finger
+        //
+        // These three points form a triangle on the palm plane. We compute:
+        // - Vector from wrist to index base: v1 = indexBase - wrist
+        // - Vector from wrist to pinky base: v2 = pinkyBase - wrist
+        // - Cross product: normal = v1 × v2 (gives perpendicular vector to palm)
+        // - Normalize the result to get a unit vector representing palm orientation
+        //
+        // The normal vector points in the direction perpendicular to the palm,
+        // which we use to determine how the palm is oriented in 3D space.
+        // ============================================================================
+
+        // ============================================================================
+        // ROTATION APPLICATION
+        // ============================================================================
+        // The palm normal vector is mapped to the cube's rotation using quaternions:
+        // 1. The palm normal represents the direction perpendicular to the palm plane
+        // 2. We create a target quaternion that aligns the cube's +Z axis with the normal
+        // 3. Smoothing is applied using quaternion slerp (spherical linear interpolation):
+        //    - targetQuaternion is computed from the palm normal direction
+        //    - currentQuaternion is smoothly interpolated toward targetQuaternion
+        //    - The smoothing factor (0.1) controls how quickly rotation updates
+        // 4. When no hand is detected, we stop updating targetQuaternion, so the cube
+        //    freezes in its last orientation while still applying final smoothing
+        // ============================================================================
+
+        let camera = null;
+        let hands = null;
+        let videoElement = null;
+        let canvasElement = null;
+        let canvasCtx = null;
+        let currentLandmarks = null; // Store current landmarks for drawing
+        
+        // Three.js setup
+        let scene, renderer, cube, threeCamera;
+        let targetQuaternion = new THREE.Quaternion();
+        let currentQuaternion = new THREE.Quaternion();
+        const SMOOTHING_FACTOR = 0.1; // Controls rotation smoothing (0-1, lower = smoother)
+        let handDetected = false;
+
+        // Initialize MediaPipe Hands
+        function initializeHands() {
+            try {
+                hands = new Hands({
+                    locateFile: (file) => {
+                        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+                    }
+                });
+
+                hands.setOptions({
+                    maxNumHands: 1,
+                    modelComplexity: 1,
+                    minDetectionConfidence: 0.5,
+                    minTrackingConfidence: 0.5
+                });
+
+                hands.onResults(onHandResults);
+                
+                console.log('MediaPipe Hands initialized successfully');
+            } catch (error) {
+                console.error('Error initializing MediaPipe Hands:', error);
+                document.getElementById('status').textContent = 'Error initializing hand tracking: ' + error.message;
+            }
+        }
+
+        // Initialize Three.js scene
+        function initializeThreeJS() {
+            const container = document.getElementById('three-container');
+            
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x2a2a2a);
+
+            // Camera
+            threeCamera = new THREE.PerspectiveCamera(75, container.clientWidth / container.clientHeight, 0.1, 1000);
+            threeCamera.position.z = 5;
+
+            // Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(container.clientWidth, container.clientHeight);
+            container.appendChild(renderer.domElement);
+
+            // Lighting
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+            scene.add(ambientLight);
+            
+            const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            directionalLight.position.set(5, 5, 5);
+            scene.add(directionalLight);
+
+            // Create cube
+            const geometry = new THREE.BoxGeometry(2, 2, 2);
+            const material = new THREE.MeshStandardMaterial({ 
+                color: 0x4CAF50,
+                metalness: 0.3,
+                roughness: 0.4
+            });
+            cube = new THREE.Mesh(geometry, material);
+            scene.add(cube);
+
+            // Add wireframe for better visibility
+            const wireframe = new THREE.WireframeGeometry(geometry);
+            const line = new THREE.LineSegments(wireframe, new THREE.LineBasicMaterial({ color: 0xffffff, opacity: 0.3, transparent: true }));
+            cube.add(line);
+
+            // Animation loop
+            function animate() {
+                requestAnimationFrame(animate);
+                
+                // Smooth rotation interpolation using quaternion slerp
+                // Only update if hand is detected, otherwise keep current rotation
+                if (handDetected) {
+                    currentQuaternion.slerp(targetQuaternion, SMOOTHING_FACTOR);
+                }
+                
+                // Apply smoothed quaternion to cube
+                cube.quaternion.copy(currentQuaternion);
+                
+                renderer.render(scene, threeCamera);
+            }
+            
+            animate();
+        }
+
+        // Compute palm normal from landmarks
+        function computePalmNormal(landmarks) {
+            // MediaPipe Hand landmarks:
+            // 0: WRIST
+            // 5: INDEX_FINGER_MCP (index finger base)
+            // 17: PINKY_MCP (pinky finger base)
+            
+            const wrist = landmarks[0];
+            const indexBase = landmarks[5];
+            const pinkyBase = landmarks[17];
+
+            // Convert to 3D vectors (MediaPipe provides x, y, z coordinates)
+            const v1 = {
+                x: indexBase.x - wrist.x,
+                y: indexBase.y - wrist.y,
+                z: indexBase.z - wrist.z
+            };
+            
+            const v2 = {
+                x: pinkyBase.x - wrist.x,
+                y: pinkyBase.y - wrist.y,
+                z: pinkyBase.z - wrist.z
+            };
+
+            // Cross product: v1 × v2 to get normal vector
+            const normal = {
+                x: v1.y * v2.z - v1.z * v2.y,
+                y: v1.z * v2.x - v1.x * v2.z,
+                z: v1.x * v2.y - v1.y * v2.x
+            };
+
+            // Normalize the vector
+            const length = Math.sqrt(normal.x * normal.x + normal.y * normal.y + normal.z * normal.z);
+            if (length > 0) {
+                normal.x /= length;
+                normal.y /= length;
+                normal.z /= length;
+            }
+
+            return normal;
+        }
+
+        // Map palm normal to quaternion rotation
+        function normalToQuaternion(normal) {
+            // Create a direction vector from the palm normal
+            // MediaPipe coordinates: x right, y down, z forward
+            // Three.js coordinates: x right, y up, z forward
+            // So we need to flip the y component
+            const direction = new THREE.Vector3(normal.x, -normal.y, normal.z).normalize();
+            
+            // Default "up" direction for the cube (cube's +Z axis)
+            const defaultUp = new THREE.Vector3(0, 0, 1);
+            
+            // Create quaternion that rotates defaultUp to match the palm normal direction
+            const quaternion = new THREE.Quaternion();
+            quaternion.setFromUnitVectors(defaultUp, direction);
+            
+            return quaternion;
+        }
+
+        // Hand connections (defined manually since MediaPipe's might not be available)
+        const HAND_CONNECTIONS_MANUAL = [
+            [0, 1], [1, 2], [2, 3], [3, 4], // Thumb
+            [0, 5], [5, 6], [6, 7], [7, 8], // Index
+            [0, 9], [9, 10], [10, 11], [11, 12], // Middle
+            [0, 13], [13, 14], [14, 15], [15, 16], // Ring
+            [0, 17], [17, 18], [18, 19], [19, 20], // Pinky
+            [5, 9], [9, 13], [13, 17] // Palm connections
+        ];
+
+        // Continuous rendering loop for video and landmarks
+        function drawCanvas() {
+            if (!canvasCtx || !canvasElement) return;
+            
+            // Clear canvas
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            
+            // Draw the video frame
+            if (videoElement && videoElement.readyState >= 2) {
+                try {
+                    canvasCtx.drawImage(videoElement, 0, 0, canvasElement.width, canvasElement.height);
+                } catch (e) {
+                    // Video might not be ready yet, continue
+                }
+            }
+            
+            // Draw hand landmarks if available
+            if (currentLandmarks && currentLandmarks.length > 0) {
+                // Draw connections (green lines)
+                canvasCtx.strokeStyle = '#00FF00';
+                canvasCtx.lineWidth = 3;
+                HAND_CONNECTIONS_MANUAL.forEach(([start, end]) => {
+                    if (currentLandmarks[start] && currentLandmarks[end]) {
+                        canvasCtx.beginPath();
+                        canvasCtx.moveTo(
+                            currentLandmarks[start].x * canvasElement.width,
+                            currentLandmarks[start].y * canvasElement.height
+                        );
+                        canvasCtx.lineTo(
+                            currentLandmarks[end].x * canvasElement.width,
+                            currentLandmarks[end].y * canvasElement.height
+                        );
+                        canvasCtx.stroke();
+                    }
+                });
+                
+                // Draw landmarks (red dots)
+                canvasCtx.fillStyle = '#FF0000';
+                currentLandmarks.forEach(landmark => {
+                    const x = landmark.x * canvasElement.width;
+                    const y = landmark.y * canvasElement.height;
+                    canvasCtx.beginPath();
+                    canvasCtx.arc(x, y, 5, 0, 2 * Math.PI);
+                    canvasCtx.fill();
+                });
+            }
+            
+            // Continue the animation loop
+            requestAnimationFrame(drawCanvas);
+        }
+
+        // Handle hand detection results
+        function onHandResults(results) {
+            // Draw hand landmarks
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                handDetected = true;
+                const landmarks = results.multiHandLandmarks[0];
+                currentLandmarks = landmarks; // Store for drawing loop
+                
+                // Compute palm normal (use original landmarks for correct 3D calculation)
+                const palmNormal = computePalmNormal(landmarks);
+                
+                // Convert to quaternion rotation
+                targetQuaternion = normalToQuaternion(palmNormal);
+                
+                // Update status
+                document.getElementById('status').textContent = 
+                    `Hand detected! Normal: (${palmNormal.x.toFixed(2)}, ${palmNormal.y.toFixed(2)}, ${palmNormal.z.toFixed(2)})`;
+            } else {
+                handDetected = false;
+                currentLandmarks = null;
+                document.getElementById('status').textContent = 'No hand detected - cube rotation frozen';
+            }
+        }
+
+        // Start camera
+        async function startCamera() {
+            try {
+                const container = document.getElementById('canvas-container');
+                
+                // Create video element
+                videoElement = document.createElement('video');
+                videoElement.setAttribute('autoplay', '');
+                videoElement.setAttribute('playsinline', '');
+                videoElement.setAttribute('muted', '');
+                videoElement.style.display = 'none'; // Hide video, we'll draw it on canvas
+                
+                // Initialize camera - use exact dimensions
+                const width = 640;
+                const height = 480;
+                
+                // Create canvas with matching dimensions
+                canvasElement = document.createElement('canvas');
+                canvasCtx = canvasElement.getContext('2d');
+                canvasElement.width = width;
+                canvasElement.height = height;
+                container.appendChild(canvasElement);
+                
+                camera = new Camera(videoElement, {
+                    onFrame: async () => {
+                        // Process hand detection
+                        if (hands) {
+                            await hands.send({ image: videoElement });
+                        }
+                    },
+                    width: width,
+                    height: height
+                });
+                
+                document.getElementById('status').textContent = 'Starting camera...';
+                await camera.start();
+                
+                // Start the continuous drawing loop
+                drawCanvas();
+                
+                document.getElementById('status').textContent = 'Camera started! Show your hand to the camera.';
+                
+            } catch (error) {
+                console.error('Error starting camera:', error);
+                document.getElementById('status').textContent = 'Error: ' + error.message;
+                alert('Error starting camera: ' + error.message + '\n\nMake sure you allow camera access when prompted.');
+            }
+        }
+
+        // Initialize everything
+        function init() {
+            initializeHands();
+            initializeThreeJS();
+            
+            document.getElementById('startBtn').addEventListener('click', async () => {
+                document.getElementById('startBtn').classList.add('hidden');
+                document.getElementById('container').classList.remove('hidden');
+                await startCamera();
+            });
+        }
+
+        // Start when page loads
+        window.addEventListener('load', init);
+    </script>
+</body>
+</html>
